@@ -97,6 +97,16 @@ _READ_ENABLED = os.environ.get("HEADROOM_MCP_READ", "off").lower().strip() in (
     "enabled",
 )
 
+# Set HEADROOM_MCP_STATS=off to hide headroom_stats, for hosts that already show
+# savings in their own UI and don't want a second, differently scoped figure.
+_STATS_ENABLED = os.environ.get("HEADROOM_MCP_STATS", "on").lower().strip() not in (
+    "off",
+    "false",
+    "0",
+    "no",
+    "disabled",
+)
+
 DEFAULT_PROXY_URL = os.environ.get("HEADROOM_PROXY_URL", "http://127.0.0.1:8787")
 
 # MCP 2.x removed ``Server.request_context``; the per-request context is now only
@@ -169,11 +179,12 @@ def _format_session_summary(
     with_hr = cost.get("with_headroom_usd", 0)
     saved = cost.get("total_saved_usd", 0)
     pct = cost.get("savings_pct", 0)
+    pct_text = f"{pct}%" if cost.get("savings_pct_available", True) else "rate unavailable"
     if without > 0:
         lines.append("Cost Impact:")
         lines.append(f"  Without Headroom:  ${without:.2f}")
         lines.append(f"  With Headroom:     ${with_hr:.2f}")
-        lines.append(f"  You saved:         ${saved:.2f} ({pct}%)")
+        lines.append(f"  You saved:         ${saved:.2f} ({pct_text})")
         breakdown = cost.get("breakdown", {})
         cache_s = breakdown.get("cache_savings_usd", 0)
         comp_s = breakdown.get("compression_savings_usd", 0)
@@ -476,6 +487,8 @@ class HeadroomMCPServer:
         self,
         proxy_url: str = DEFAULT_PROXY_URL,
         check_proxy: bool = True,
+        *,
+        proxy_token: str | None = None,
     ):
         self.proxy_url = proxy_url
         self.check_proxy = check_proxy
@@ -488,6 +501,14 @@ class HeadroomMCPServer:
 
         if not MCP_AVAILABLE or Server is None:
             raise ImportError("MCP SDK not installed. Install with: pip install mcp")
+
+        if proxy_token:
+            self._http_client = httpx.AsyncClient(
+                headers={"X-Headroom-Proxy-Token": proxy_token},
+                timeout=15.0,
+                follow_redirects=False,
+                trust_env=False,
+            )
 
         # MCP 2.x registers handlers as constructor callbacks. Bound methods are
         # resolved at call time, so passing them here does not require the rest of
@@ -801,20 +822,24 @@ class HeadroomMCPServer:
                     "required": ["hash"],
                 },
             ),
-            Tool(
-                name=STATS_TOOL_NAME,
-                description=(
-                    "Show compression statistics for this session: "
-                    "total compressions, tokens saved, estimated cost savings, "
-                    "and recent compression events."
-                ),
-                input_schema={
-                    "type": "object",
-                    "properties": {},
-                    "required": [],
-                },
-            ),
         ]
+
+        if _STATS_ENABLED:
+            tools.append(
+                Tool(
+                    name=STATS_TOOL_NAME,
+                    description=(
+                        "Show compression statistics for this session: "
+                        "total compressions, tokens saved, estimated cost savings, "
+                        "and recent compression events."
+                    ),
+                    input_schema={
+                        "type": "object",
+                        "properties": {},
+                        "required": [],
+                    },
+                )
+            )
 
         # Conditionally add headroom_read (behind feature flag)
         if _READ_ENABLED:
@@ -872,7 +897,7 @@ class HeadroomMCPServer:
                 result = await self._handle_compress(arguments)
             elif name == CCR_TOOL_NAME:
                 result = await self._handle_retrieve(arguments)
-            elif name == STATS_TOOL_NAME:
+            elif name == STATS_TOOL_NAME and _STATS_ENABLED:
                 result = await self._handle_stats()
             elif name == READ_TOOL_NAME and _READ_ENABLED:
                 result = await self._handle_read(arguments)
@@ -1370,17 +1395,20 @@ class HeadroomMCPServer:
 def create_ccr_mcp_server(
     proxy_url: str = DEFAULT_PROXY_URL,
     direct_mode: bool = False,
+    *,
+    proxy_token: str | None = None,
 ) -> HeadroomMCPServer:
     """Create a Headroom MCP server instance.
 
     Args:
         proxy_url: URL of the Headroom proxy server (for retrieval fallback).
         direct_mode: Ignored (kept for backward compatibility).
+        proxy_token: Credential for proxy stats and retrieval.
 
     Returns:
         HeadroomMCPServer instance.
     """
-    return HeadroomMCPServer(proxy_url=proxy_url)
+    return HeadroomMCPServer(proxy_url=proxy_url, proxy_token=proxy_token)
 
 
 async def main() -> None:

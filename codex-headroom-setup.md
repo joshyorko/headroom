@@ -151,6 +151,22 @@ HEADROOM_PROXY_URL = "http://10.10.10.89"
 # --- end Headroom MCP server ---
 ```
 
+If the proxy requires a token, use the following registration with a build
+that supports `--codex-proxy`. The stdio server reads `base_url` and
+`http_headers.X-Headroom-Proxy-Token` from `model_providers.headroom` in
+your user-level Codex config. It removes the final `/v1` for proxy routes
+and ignores other proxy URL settings. The token stays out of the MCP config.
+
+```toml
+[mcp_servers.headroom]
+command = "headroom"
+args = ["mcp", "serve", "--codex-proxy"]
+```
+
+Start a new session and call `headroom_stats`. Check for the proxy request
+count and lifetime totals. The local compression count covers only direct
+MCP calls.
+
 With `--serena`, it registers Serena:
 
 ```toml

@@ -6,6 +6,8 @@ These are real tests that:
 - Test MCP server initialization (when MCP SDK is available)
 """
 
+import os
+import shutil
 import sys
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -178,6 +180,92 @@ class TestMCPStatusCommand:
 class TestMCPServeCommand:
     """Test 'headroom mcp serve' command."""
 
+    @pytest.mark.skipif(not MCP_AVAILABLE, reason="MCP SDK not installed")
+    def test_codex_proxy_binds_token_to_provider_only(self, monkeypatch, tmp_path):
+        import httpx
+
+        from headroom.ccr.mcp_server import HeadroomMCPServer
+
+        monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+        monkeypatch.setenv("HEADROOM_PROXY_URL", "https://override.invalid")
+        (tmp_path / "config.toml").write_text(
+            '[model_providers.headroom]\nbase_url = "https://proxy.test/tenant/v1/"\n'
+            "[model_providers.headroom.http_headers]\n"
+            'X-Headroom-Proxy-Token = "test-token"\nAuthorization = "ignore-me"\n'
+        )
+        requests = []
+
+        def respond(request):
+            requests.append(request)
+            if request.url.path.endswith("/stats"):
+                return httpx.Response(200, json={"requests_total": 9})
+            if request.url.path.endswith("/livez"):
+                return httpx.Response(200, json={"alive": True, "status": "healthy"})
+            return httpx.Response(307, headers={"location": "https://redirect.invalid"})
+
+        async def run_stdio(server):
+            assert await server._fetch_full_proxy_stats() == {"requests_total": 9}
+            with pytest.raises(httpx.HTTPStatusError):
+                await server._retrieve_via_proxy("12345678")
+            assert await server._probe_proxy_unreachable() is None
+
+        client = httpx.AsyncClient
+        monkeypatch.setattr(
+            httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(respond), **kw)
+        )
+        monkeypatch.setattr(HeadroomMCPServer, "run_stdio", run_stdio)
+        result = CliRunner().invoke(
+            main, ["mcp", "serve", "--codex-proxy", "--proxy-url", "https://cli.invalid"]
+        )
+        assert result.exit_code == 0, result.output
+        assert "test-token" not in result.output
+        assert [(str(r.url), r.headers.get("X-Headroom-Proxy-Token")) for r in requests] == [
+            ("https://proxy.test/tenant/stats", "test-token"),
+            ("https://proxy.test/tenant/v1/retrieve", "test-token"),
+            ("https://proxy.test/tenant/livez", None),
+        ]
+        assert all("Authorization" not in r.headers for r in requests)
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "ftp://proxy",
+            "https://user:secret@proxy",
+            "https://proxy/?key=secret",
+            "https://proxy/#secret",
+            "http://",
+            "http://bad host",
+            "https://proxy:65536",
+            "https://proxy/v1?",
+        ],
+    )
+    def test_codex_proxy_rejects_invalid_provider_url(self, monkeypatch, tmp_path, url):
+        monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+        (tmp_path / "config.toml").write_text(
+            f'[model_providers.headroom]\nbase_url = "{url}"\n'
+            'http_headers = { X-Headroom-Proxy-Token = "secret" }\n'
+        )
+        result = CliRunner().invoke(main, ["mcp", "serve", "--codex-proxy"])
+        assert result.exit_code != 0
+        assert "base_url" in result.output
+        assert "secret" not in result.output
+
+    @pytest.mark.parametrize("headers", ["{}", '{ X-Headroom-Proxy-Token = " " }'])
+    def test_codex_proxy_requires_token(self, monkeypatch, tmp_path, headers):
+        monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+        (tmp_path / "config.toml").write_text(
+            '[model_providers.headroom]\nbase_url = "https://proxy.test/v1"\n'
+            f"http_headers = {headers}\n"
+        )
+        result = CliRunner().invoke(main, ["mcp", "serve", "--codex-proxy"])
+        assert result.exit_code != 0
+        assert "X-Headroom-Proxy-Token" in result.output
+
+    def test_codex_proxy_requires_stdio(self):
+        result = CliRunner().invoke(main, ["mcp", "serve", "--codex-proxy", "--transport", "http"])
+        assert result.exit_code != 0
+        assert "stdio" in result.output
+
     def test_serve_help(self):
         """Serve command shows help."""
         runner = CliRunner()
@@ -311,3 +399,66 @@ class TestMCPUninstallWithRegistrars:
         assert result.exit_code == 0
         assert "nothing to uninstall" in result.output.lower()
         assert registrar.removed == []
+
+    def test_uninstall_reports_incomplete_cleanup_and_exits_nonzero(self, tmp_path, monkeypatch):
+        # Issue #5129: an Antigravity cache that could not be deleted was
+        # reported as "removed" with exit code 0.
+        from headroom.mcp_registry import AntigravityRegistrar
+
+        registrar = AntigravityRegistrar(home_dir=tmp_path)
+        registrar.register_server(ServerSpec(name="headroom", command="headroom"))
+        cache_dir = tmp_path / ".gemini" / "antigravity" / "mcp" / "headroom"
+        cache_dir.mkdir(parents=True)
+
+        def deny(path):
+            if not path.exists():
+                raise FileNotFoundError(path)
+            raise PermissionError(13, "Permission denied", str(path))
+
+        runner = CliRunner()
+        with patch("headroom.mcp_registry.get_all_registrars", return_value=[registrar]):
+            with monkeypatch.context() as patched:
+                patched.setattr(shutil, "rmtree", deny)
+                failed = runner.invoke(main, ["mcp", "uninstall", "--agent", "antigravity"])
+            retried = runner.invoke(main, ["mcp", "uninstall", "--agent", "antigravity"])
+
+        assert failed.exit_code == 1
+        assert "Antigravity IDE: could not delete the MCP cache" in failed.output
+        assert str(cache_dir) in failed.output
+        assert "removed" not in failed.output.replace("a removed server", "")
+        assert "nothing to uninstall" not in failed.output.lower()
+
+        assert retried.exit_code == 0
+        assert "Antigravity IDE: removed headroom" in retried.output
+        assert not cache_dir.exists()
+
+    @pytest.mark.skipif(
+        os.name == "nt" or getattr(os, "geteuid", lambda: 0)() == 0,
+        reason="needs POSIX permissions that the current user cannot bypass",
+    )
+    def test_uninstall_reports_a_cache_it_is_not_allowed_to_look_at(self, tmp_path):
+        # A cache whose parent denies traversal is not "no cache": the lookup
+        # fails with PermissionError and the directory is still there.
+        from headroom.mcp_registry import AntigravityRegistrar
+
+        registrar = AntigravityRegistrar(home_dir=tmp_path)
+        registrar.register_server(ServerSpec(name="headroom", command="headroom"))
+        cache_dir = tmp_path / ".gemini" / "antigravity" / "mcp" / "headroom"
+        cache_dir.mkdir(parents=True)
+
+        runner = CliRunner()
+        with patch("headroom.mcp_registry.get_all_registrars", return_value=[registrar]):
+            cache_dir.parent.chmod(0o000)
+            try:
+                denied = runner.invoke(main, ["mcp", "uninstall", "--agent", "antigravity"])
+            finally:
+                cache_dir.parent.chmod(0o755)
+            retried = runner.invoke(main, ["mcp", "uninstall", "--agent", "antigravity"])
+
+        assert denied.exit_code == 1
+        assert "Antigravity IDE: could not delete the MCP cache for 'headroom'" in denied.output
+        assert str(cache_dir) in denied.output
+        assert "Permission denied" in denied.output
+
+        assert retried.exit_code == 0
+        assert not cache_dir.exists()

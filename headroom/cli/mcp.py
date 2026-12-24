@@ -145,7 +145,7 @@ def mcp_uninstall(agents: tuple[str, ...]) -> None:
         headroom mcp uninstall                       # every detected agent
         headroom mcp uninstall --agent antigravity   # Antigravity IDE only
     """
-    from headroom.mcp_registry import get_all_registrars
+    from headroom.mcp_registry import MCPUnregisterError, get_all_registrars
 
     registrars = get_all_registrars()
     if agents:
@@ -156,20 +156,27 @@ def mcp_uninstall(agents: tuple[str, ...]) -> None:
             raise SystemExit(1)
 
     removed = False
+    incomplete = False
 
     for registrar in registrars:
         if not registrar.detect():
             continue
         removed_names: list[str] = []
         for server_name in ("headroom", "codebase-memory-mcp"):
-            if registrar.unregister_server(server_name):
-                removed_names.append(server_name)
+            try:
+                if registrar.unregister_server(server_name):
+                    removed_names.append(server_name)
+            except MCPUnregisterError as exc:
+                click.echo(f"✗ {registrar.display_name}: {exc}", err=True)
+                incomplete = True
         if removed_names:
             click.echo(
                 f"✓ {registrar.display_name}: removed {', '.join(removed_names)} MCP server(s)"
             )
             removed = True
 
+    if incomplete:
+        raise SystemExit(1)
     if not removed:
         click.echo("Headroom MCP is not configured. Nothing to uninstall.")
 
@@ -296,7 +303,55 @@ def mcp_status() -> None:
         click.echo("Proxy Status:   ? (httpx not installed)")
 
 
+def _codex_proxy() -> tuple[str, str]:
+    import httpx
+
+    from headroom.install.paths import codex_config_path
+    from headroom.providers.codex.config_toml import loads_codex_config
+
+    try:
+        config = loads_codex_config(codex_config_path().read_text(encoding="utf-8"))
+        provider = config["model_providers"]["headroom"]
+        base_url = provider["base_url"]
+        headers = provider["http_headers"]
+        token = headers["X-Headroom-Proxy-Token"]
+    except (OSError, ValueError, KeyError, TypeError):
+        raise click.ClickException(
+            "Set model_providers.headroom.base_url and http_headers.X-Headroom-Proxy-Token "
+            "in your Codex config.toml."
+        ) from None
+
+    try:
+        url = httpx.URL(base_url)
+    except (TypeError, httpx.InvalidURL):
+        raise click.ClickException("Invalid Codex Headroom base_url.") from None
+    if (
+        url.scheme not in {"http", "https"}
+        or not url.host
+        or url.userinfo
+        or (url.port is not None and not 1 <= url.port <= 65535)
+        or any(c.isspace() or c in "?#\\" for c in base_url)
+    ):
+        raise click.ClickException(
+            "Expected an HTTP(S) base_url without credentials, query or fragment."
+        )
+    if (
+        not isinstance(token, str)
+        or not token
+        or not token.isascii()
+        or not token.isprintable()
+        or token != token.strip()
+    ):
+        raise click.ClickException("Invalid Codex X-Headroom-Proxy-Token.")
+    return str(url).rstrip("/").removesuffix("/v1"), token
+
+
 @mcp.command("serve")
+@click.option(
+    "--codex-proxy",
+    is_flag=True,
+    help="Use the Headroom URL and token from your Codex config instead of --proxy-url (stdio only).",
+)
 @click.option(
     "--proxy-url",
     default=None,
@@ -341,6 +396,7 @@ def mcp_status() -> None:
 )
 def mcp_serve(
     proxy_url: str | None,
+    codex_proxy: bool,
     transport: str,
     host: str,
     port: int,
@@ -385,8 +441,13 @@ def mcp_serve(
 
     transport = transport.lower()
 
-    # Use default if not specified
-    effective_proxy_url = proxy_url or DEFAULT_PROXY_URL
+    proxy_token = None
+    if codex_proxy:
+        if transport != "stdio":
+            raise click.UsageError("--codex-proxy requires stdio transport.")
+        effective_proxy_url, proxy_token = _codex_proxy()
+    else:
+        effective_proxy_url = proxy_url or DEFAULT_PROXY_URL
 
     if direct:
         click.echo(
@@ -394,7 +455,7 @@ def mcp_serve(
             err=True,
         )
 
-    server = create_ccr_mcp_server(proxy_url=effective_proxy_url)
+    server = create_ccr_mcp_server(proxy_url=effective_proxy_url, proxy_token=proxy_token)
 
     async def run() -> None:
         try:
